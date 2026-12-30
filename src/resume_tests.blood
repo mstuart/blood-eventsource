@@ -91,3 +91,56 @@ test "default header cap is 4096 bytes" {
     assert read_chunk(mut d, "id:$id\n\n")?.len() == 0
     assert (try d.last_event_id_header()) is .Err(.InvalidHeader)
 }
+
+test "a checkpoint owns committed state and excludes partial events and pending IDs" {
+    let d = Decoder.new()
+    let _ = read_chunk(mut d, "id: one\n\nretry: 18\nid: two\ndata: unfinished\n")?
+    let saved = d.checkpoint()
+    assert saved == Checkpoint { id: "one", retry_ms: .Some(18) }
+    let _ = read_chunk(mut d, "\nretry: 40\n")?
+    assert saved.last_event_id_header()? == .Some("one")
+    assert (try saved.last_event_id_header(2)) is .Err(.InvalidHeader)
+    let fresh = Decoder.new()
+    fresh.restore(saved)?
+    assert read_chunk(mut fresh, "\u{feff}data:new\n\n")? == [Event { event: "message", data: "new", id: "one" }]
+    assert fresh.retry_ms() == .Some(18)
+}
+
+test "invalid checkpoints leave partial lines and cursor intact" {
+    let d = Decoder.new()
+    let _ = read_chunk(mut d, "id:x\n\ndat")?
+    for id in ["a\rb", "a\nb", "a\0b"] {
+        let saved = Checkpoint { id: id.clone() }
+        assert (try d.restore(saved)) is .Err(.InvalidHeader)
+    }
+    assert read_chunk(mut d, "a:y\n\n")? == [Event { event: "message", data: "y", id: "x" }]
+}
+
+test "restoring protocol IDs preserves stricter header checks and byte limits" {
+    let d = Decoder.new(8, 1)
+    assert !d.is_closed()
+    d.finish()
+    assert d.is_closed()
+    let saved = Checkpoint { id: "雪", retry_ms: .Some(0) }
+    d.restore(saved)?
+    assert !d.is_closed()
+    assert (try saved.last_event_id_header()) is .Err(.InvalidHeader)
+    assert (try read_chunk(mut d, "data:xx\n")) is .Err(.DataTooLong)
+    assert d.is_closed()
+    assert d.checkpoint() == saved
+    d.reset()
+    assert !d.is_closed()
+    assert d.checkpoint() == Checkpoint {}
+    assert (try read_chunk(mut d, "123456789")) is .Err(.LineTooLong)
+}
+
+test "reconnect delay caps fallback and hints including zero and maximum" {
+    let saved = Checkpoint {}
+    assert saved.delay_ms(80, 70) == 70
+    assert saved.delay_ms(60, 70) == 60
+    saved.retry_ms = .Some(0)
+    assert saved.delay_ms(60, 70) == 0
+    saved.retry_ms = .Some(std.u64.MAX)
+    assert saved.delay_ms(60, 70) == 70
+    assert saved.delay_ms(60, 0) == 0
+}

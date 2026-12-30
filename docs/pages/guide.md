@@ -122,3 +122,11 @@ test "stop reading a rejected response" {
 ```
 
 The last committed ID remains available. If the same event exceeds the limit on every retry, stop and inspect the producer or adjust the budget before starting a new subscription.
+
+## Resume after a process restart
+
+After processing an event successfully, take a checkpoint **before reading ahead**. Store its ID and optional retry hint with the subscription. A later blank line can commit a new ID even without dispatching an event. Saving that later ID too early could skip unprocessed work.
+
+Rebuild a `Checkpoint` from trusted storage and call `saved.last_event_id_header()` to prepare the next request. Omit the header on `.None`. If validation fails, follow the provider’s recovery policy. Never substitute the raw ID. Use `saved.delay_ms(3000, 30000)` for a three-second fallback and a thirty-second ceiling. Apply a local minimum if a zero hint could cause a tight loop.
+
+Call `decoder.restore(saved)` before feeding the new body. For another connection in the same process, `reconnect()` keeps the current cursor. For a different subscription, `reset()` clears it. All three retain the configured byte limits.
