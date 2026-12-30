@@ -1,0 +1,11 @@
+namespace examples
+
+test "stop reading a rejected response" {
+    let decoder = eventsource.Decoder.new(64, 4)
+    let wire = "id: 7\n\nid: 8\ndata: ab\ndata: cd\n\ndata: end\n\n"
+    let at = 0u64
+    // The newline between the two values is the fifth byte.
+    assert (try decoder.next(wire, mut at)) is .Err(.DataTooLong)
+    assert decoder.last_event_id() == "7"
+    assert (try decoder.next(wire, mut at)) is .Err(.Closed)
+}

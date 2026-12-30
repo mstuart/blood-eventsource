@@ -1,0 +1,15 @@
+namespace examples
+
+test "decode a split UTF-8 character one byte at a time" {
+    let decoder = eventsource.Decoder.new()
+    let wire: [u8] = "data: café\r\n\r\n"
+    let payloads: Vec<str> = []
+    for i in 0..wire.len() {
+        let at = 0u64
+        while decoder.next(wire[i..i+1], mut at)? is .Some(item) {
+            payloads.push(item.data.clone())
+        }
+    }
+    decoder.finish()
+    assert payloads == ["café"]
+}

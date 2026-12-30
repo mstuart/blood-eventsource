@@ -1,0 +1,112 @@
+namespace eventsource
+
+test "full line can end in a later chunk with either terminator" {
+    let d = Decoder.new(6, 1)
+    assert read_chunk(mut d, "data:x")?.len() == 0
+    let out = read_chunk(mut d, "\r\n\r\ndata:y\n\n")?
+    assert out == [
+        Event { event: "message", data: "x", id: "" },
+        Event { event: "message", data: "y", id: "" },
+    ]
+}
+
+test "line overflow closes the stream before a suffix can become a new field" {
+    let d = Decoder.new(8)
+    assert read_chunk(mut d, "id:a\n\nid:b\nretry:2\ndata:abc")?.len() == 0
+    let at = 0u64
+    let tail = "xdata:bad\n\ndata:bad\n\n"
+    assert (try d.next(tail, mut at)) is .Err(.LineTooLong)
+    assert at == 1
+    assert (try d.next(tail, mut at)) is .Err(.Closed)
+    assert d.last_event_id() == "a"
+    assert d.retry_ms() == .Some(2)
+    d.reconnect()
+    assert read_chunk(mut d, "data:ok\n\n")? == [Event { event: "message", data: "ok", id: "a" }]
+}
+
+test "line cap counts comment, ignored field and leading BOM bytes" {
+    let d = Decoder.new(3)
+    for line in [":abc\n", "name\n", "\u{feff}:\n", "雪x"] {
+        assert (try read_chunk(mut d, line)) is .Err(.LineTooLong)
+        d.reconnect()
+    }
+    assert read_chunk(mut d, "\u{feff}\n:xy\n\n")?.len() == 0
+}
+
+test "the inserted newline counts even between empty fields" {
+    let d = Decoder.new(10, 1)
+    assert read_chunk(mut d, "data\ndata\n\n")? == [Event { event: "message", data: "\n", id: "" }]
+    assert (try read_chunk(mut d, "data\ndata\ndata\n\n")) is .Err(.DataTooLong)
+    assert (try read_chunk(mut d, "data\n\n")) is .Err(.Closed)
+}
+
+test "decoded byte limit includes replacement characters" {
+    let d = Decoder.new(10, 2)
+    assert read_chunk(mut d, "data:é\n\n")? == [Event { event: "message", data: "é", id: "" }]
+    let wire = std.bytes.of_str("data:")
+    wire.push_byte(0xff)
+    wire.push_bytes("\n\n")
+    assert (try read_chunk(mut d, wire.view_of())) is .Err(.DataTooLong)
+}
+
+test "event data overflow drops a pending ID and preserves earlier dispatches" {
+    let d = Decoder.new(8, 3)
+    let wire = "id:A\ndata:a\ndata:b\n\nid:B\ndata:xyz\ndata\n\n"
+    let at = 0u64
+    let first = d.next(wire, mut at)?
+    assert (try d.next(wire, mut at)) is .Err(.DataTooLong)
+    assert first == .Some(Event { event: "message", data: "a\nb", id: "A" })
+    assert d.last_event_id() == "A"
+    d.reconnect()
+    assert (try read_chunk(mut d, "data:ab\ndata:c\n\n")) is .Err(.DataTooLong)
+}
+
+test "zero limits permit empty lines and empty data respectively" {
+    let d = Decoder.new(0, 0)
+    assert read_chunk(mut d, "\n\r\r\n")?.len() == 0
+    assert (try read_chunk(mut d, ":")) is .Err(.LineTooLong)
+    let empty = Decoder.new(16, 0)
+    assert read_chunk(mut empty, "data\n\n")? == [Event { event: "message", data: "", id: "" }]
+    assert (try read_chunk(mut empty, "data:x\n")) is .Err(.DataTooLong)
+}
+
+test "one chunk can exceed both limits across many independent events" {
+    let d = Decoder.new(6, 1)
+    let wire = ""
+    for _ in 0..2048 { wire.push(":tick\rdata:x\r\r") }
+    let at = 0u64
+    let count = 0u64
+    while d.next(wire, mut at)? is .Some(item) {
+        assert item.data == "x"
+        count += 1
+    }
+    assert count == 2048
+    assert at == wire.len()
+}
+
+test "default line cap is 65536 bytes and applies before a terminator arrives" {
+    let d = Decoder.new()
+    let line = std.text.repeat("a", 65536)
+    assert read_chunk(mut d, line)?.len() == 0
+    assert read_chunk(mut d, "\r")?.len() == 0
+    assert (try read_chunk(mut d, "$line!")) is .Err(.LineTooLong)
+}
+
+test "default data cap allows exactly one MiB joined across several lines" {
+    let d = Decoder.new()
+    let block = std.text.repeat("x", 32767)
+    let prefix = std.text.repeat("data:$block\n", 32)
+    assert read_chunk(mut d, prefix)?.len() == 0
+    let out = read_chunk(mut d, "data\n\n")?
+    assert out.len() == 1
+    assert out[0].data.len() == 1048576
+    assert out[0].data.ends_with("\n")
+    assert read_chunk(mut d, prefix)?.len() == 0
+    assert (try read_chunk(mut d, "data:x\n")) is .Err(.DataTooLong)
+}
+
+test "maximum u64 limits do not wrap on a nonzero offset" {
+    let d = Decoder.new(std.u64.MAX, std.u64.MAX)
+    let at = 2u64
+    assert d.next("--data:x\ndata:y\n\n", mut at)? == .Some(Event { event: "message", data: "x\ny", id: "" })
+}

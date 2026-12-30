@@ -1,0 +1,19 @@
+namespace examples
+
+test "read two updates across a chunk boundary" {
+    let decoder = eventsource.Decoder.new()
+    let payloads: Vec<str> = []
+    let chunks: Vec<str> = [
+        "id: 41\nevent: stock\ndata: red\r",
+        "\ndata: blue\r\n\r\nid: 42\ndata: green\n\n",
+    ]
+    for chunk in chunks {
+        let at = 0u64
+        while decoder.next(chunk, mut at)? is .Some(item) {
+            payloads.push(item.data.clone())
+        }
+    }
+    decoder.finish()
+    assert payloads == ["red\nblue", "green"]
+    assert decoder.last_event_id_header()? == .Some("42")
+}

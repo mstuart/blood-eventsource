@@ -1,0 +1,36 @@
+namespace eventsource
+
+// Accept only ASCII digits. Unrepresentable server hints leave the previous
+// value intact. Leading zeros count as digits and do not cause overflow.
+priv fn retry_value(value: str) -> Option<u64> {
+    if value.is_empty() { return .None }
+    let result = 0u64
+    let bytes: [u8] = value
+    for b in bytes {
+        if b < '0' || b > '9' { return .None }
+        let digit = b.to_u64() - 48
+        if result > (std.u64.MAX - digit) / 10 { return .None }
+        result = result * 10 + digit
+    }
+    .Some(result)
+}
+
+/// Last ID committed by a blank line, or "" before the first ID or after a reset.
+pub fn Decoder.last_event_id(d: Decoder) -> str { d.committed_id.clone() }
+
+/// Last valid retry hint in milliseconds. A terminated retry line takes
+/// effect immediately, even without an event or a following blank line.
+pub fn Decoder.retry_ms(d: Decoder) -> Option<u64> { d.retry }
+
+/// Return the Last-Event-ID value, or None when the header should be omitted.
+/// Use printable ASCII without outer spaces so trimming cannot alter the ID.
+pub fn Decoder.last_event_id_header(d: Decoder, max_bytes: u64 = 4096) -> Option<str> fails { Error } {
+    let id = d.committed_id
+    if id.is_empty() { return .None }
+    if id.len() > max_bytes || id.starts_with(" ") || id.ends_with(" ") { fail .InvalidHeader }
+    let bytes: [u8] = id
+    for b in bytes {
+        if b < 32 || b > 126 { fail .InvalidHeader }
+    }
+    .Some(id.clone())
+}

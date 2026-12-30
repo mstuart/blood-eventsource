@@ -1,0 +1,127 @@
+namespace eventsource
+
+priv fn collect(mut d: Decoder, chunk: [u8], mut out: Vec<Event>) fails { Error } {
+    let at = 0u64
+    while d.next(chunk, mut at)? is .Some(item) {
+        out.push(item.clone())
+    }
+    assert at == chunk.len()
+}
+
+priv fn read_chunk(mut d: Decoder, chunk: [u8]) -> Vec<Event> fails { Error } {
+    let events: Vec<Event> = []
+    collect(mut d, chunk, mut events)?
+    move events
+}
+
+test "every split gives the same events through BOM, Unicode, CRLF and bare CR" {
+    let raw: [u8] = "\u{feff}id: ☀\r\nevent: update\rdata: 北\n:ping\r\ndata: 🌊\r\n\r\ndata\n\nretry: 42\n"
+    let expected: Vec<Event> = [
+        Event { id: "☀", event: "update", data: "北\n🌊" },
+        Event { id: "☀", event: "message", data: "" },
+    ]
+    for cut in 0..(raw.len() + 1) {
+        let d = Decoder.new()
+        let out = read_chunk(mut d, raw[..cut])?
+        collect(mut d, "", mut out)?
+        collect(mut d, raw[cut..], mut out)?
+        assert out == expected
+        assert d.retry_ms() == .Some(42)
+    }
+    let d = Decoder.new()
+    let out: Vec<Event> = []
+    for i in 0..raw.len() {
+        collect(mut d, raw[i..i+1], mut out)?
+    }
+    assert out == expected
+    assert d.retry_ms() == .Some(42)
+}
+
+test "pause and resume without consuming later hints or IDs in the same chunk" {
+    let d = Decoder.new()
+    let at = 0u64
+    let wire = "data:a\r\n\r\nid:2\nretry:9\ndata:b\n\n"
+    let first = d.next(wire, mut at)?
+    assert first == .Some(Event { event: "message", data: "a", id: "" })
+    assert d.last_event_id() == ""
+    assert d.retry_ms() == .None
+    assert at == 9
+    assert d.next(wire, mut at)? == .Some(Event { event: "message", data: "b", id: "2" })
+    assert d.retry_ms() == .Some(9)
+    assert d.next(wire, mut at)? is .None
+    assert at == wire.len()
+    assert first == .Some(Event { event: "message", data: "a", id: "" })
+}
+
+test "field names are case sensitive and only the first colon and one space are special" {
+    let d = Decoder.new()
+    let out = read_chunk(mut d, " Data:1\nDATA:2\ndata :3\nunknown:4\n:data:5\nevent:  a:b\ndata:  x:y  \ndata:\tz\n\n")?
+    assert out == [Event { event: " a:b", data: " x:y  \n\tz", id: "" }]
+}
+
+test "no data suppresses dispatch and clears the event name" {
+    let d = Decoder.new()
+    let out = read_chunk(mut d, "event: old\n: comment\n\n\nid:1\n\ndata\n\nevent: old\nevent:\ndata:\ndata\n\n")?
+    assert out == [
+        Event { event: "message", data: "", id: "1" },
+        Event { event: "message", data: "\n", id: "1" },
+    ]
+}
+
+test "empty data lines preserve leading and trailing newlines" {
+    let d = Decoder.new()
+    let out = read_chunk(mut d, "event: a\nevent:b\ndata:\ndata: middle\ndata\n\n")?
+    assert out == [Event { event: "b", data: "\nmiddle\n", id: "" }]
+}
+
+test "strip only one BOM at the beginning of each connection" {
+    let d = Decoder.new()
+    let out = read_chunk(mut d, "\u{feff}\u{feff}data:hidden\n\n\u{feff}data:hidden\ndata:\u{feff}visible\n\n")?
+    assert out == [Event { event: "message", data: "\u{feff}visible", id: "" }]
+    d.reconnect()
+    assert read_chunk(mut d, "\u{feff}data:ok\n\n")? == [Event { event: "message", data: "ok", id: "" }]
+}
+
+test "replace malformed UTF-8 in names, data and IDs across chunk boundaries" {
+    let wire = std.bytes.Bytes.new()
+    wire.push_bytes("event:")
+    wire.push_byte(0xff)
+    wire.push_bytes("\nid:")
+    wire.push_byte(0x80)
+    wire.push_bytes("\ndata:")
+    wire.push_byte(0xe2)
+    wire.push_byte(0x82)
+    wire.push_bytes("x\n\n")
+    let d = Decoder.new()
+    let out: Vec<Event> = []
+    for i in 0..wire.len() {
+        collect(mut d, wire.view_of()[i..i+1], mut out)?
+    }
+    assert out == [Event { event: "�", data: "�x", id: "�" }]
+}
+
+test "NUL invalidates just the ID field and remains in payload data" {
+    let d = Decoder.new()
+    let out = read_chunk(mut d, "id: before\nid: a\0b\ndata: a\0b\n\n")?
+    assert out == [Event { event: "message", data: "a\0b", id: "before" }]
+}
+
+test "LF after a CR that dispatched an event is consumed once even after empty reads" {
+    let d = Decoder.new()
+    let first = read_chunk(mut d, "data:a\r\r")?
+    assert first.len() == 1
+    assert read_chunk(mut d, "")?.len() == 0
+    assert read_chunk(mut d, "\ndata:b\r")?.len() == 0
+    assert read_chunk(mut d, "")?.len() == 0
+    let second = read_chunk(mut d, "\ndata:c\r\n\r")?
+    assert second == [Event { event: "message", data: "b\nc", id: "" }]
+}
+
+test "offset beyond chunk fails without dropping the buffered prefix" {
+    let d = Decoder.new()
+    let at = 0u64
+    assert d.next("dat", mut at)? is .None
+    assert (try d.next("", mut at)) is .Err(.InvalidOffset)
+    assert at == 3
+    assert read_chunk(mut d, "a:yes\n\n")? == [Event { event: "message", data: "yes", id: "" }]
+}

@@ -1,0 +1,93 @@
+namespace eventsource
+
+test "an ID becomes visible on the blank line even without data" {
+    let d = Decoder.new()
+    assert d.last_event_id_header()? is .None
+    assert read_chunk(mut d, "id: one\nid: two\n")?.len() == 0
+    assert d.last_event_id() == ""
+    assert read_chunk(mut d, "\n")?.len() == 0
+    assert d.last_event_id() == "two"
+    assert d.last_event_id_header()? == .Some("two")
+    assert read_chunk(mut d, "data: a\n\ndata: b\n\n")? == [
+        Event { event: "message", data: "a", id: "two" },
+        Event { event: "message", data: "b", id: "two" },
+    ]
+}
+
+test "bare and empty ID fields reset the reconnect header" {
+    let d = Decoder.new()
+    for reset in ["id", "id:", "id: "] {
+        assert read_chunk(mut d, "id: old\n\n")?.len() == 0
+        let out = read_chunk(mut d, "$reset\ndata\n\n")?
+        assert out == [Event { event: "message", data: "", id: "" }]
+        assert d.last_event_id_header()? is .None
+    }
+}
+
+test "terminated retry lines take effect immediately and invalid values do not reset them" {
+    let d = Decoder.new()
+    assert read_chunk(mut d, "retry: 0002")?.len() == 0
+    assert d.retry_ms() is .None
+    assert read_chunk(mut d, "5\r")?.len() == 0
+    assert d.retry_ms() == .Some(25)
+    for invalid in ["", "-1", "+1", "1.0", "1s", " 2", "1 ", "２", "18446744073709551616"] {
+        assert read_chunk(mut d, "retry: $invalid\n")?.len() == 0
+        assert d.retry_ms() == .Some(25)
+    }
+    assert read_chunk(mut d, "retry: 018446744073709551615\n")?.len() == 0
+    assert d.retry_ms() == .Some(std.u64.MAX)
+    assert read_chunk(mut d, "retry: 0\n")?.len() == 0
+    assert d.retry_ms() == .Some(0)
+}
+
+test "EOF never supplies a missing line break or dispatch" {
+    let d = Decoder.new()
+    assert read_chunk(mut d, "id: a\n\nid: b\nretry: 75\ndata: tail\nretry: 9")?.len() == 0
+    d.finish()
+    d.finish()
+    assert d.last_event_id() == "a"
+    assert d.retry_ms() == .Some(75)
+    let at = 0u64
+    assert (try d.next("\n", mut at)) is .Err(.Closed)
+    assert at == 0
+    d.reconnect()
+    assert d.retry_ms() == .Some(75)
+    assert read_chunk(mut d, "data: head\n\n")? == [Event { event: "message", data: "head", id: "a" }]
+}
+
+test "direct reconnect forgets partial fields and an unfinished CRLF" {
+    let d = Decoder.new()
+    assert read_chunk(mut d, "id: x\r\rid:\revent: old\rdata: old\r")?.len() == 0
+    d.reconnect()
+    assert read_chunk(mut d, "\n\u{feff}data: hidden\ndata: visible\n\n")? == [
+        Event { event: "message", data: "visible", id: "x" },
+    ]
+}
+
+test "header limit is inclusive and leaves the cursor untouched on failure" {
+    let d = Decoder.new()
+    assert read_chunk(mut d, "id: a b\n\n")?.len() == 0
+    assert (try d.last_event_id_header(2)) is .Err(.InvalidHeader)
+    assert d.last_event_id_header(3)? == .Some("a b")
+    assert d.last_event_id() == "a b"
+}
+
+test "protocol IDs remain readable even when unsafe for the ASCII header helper" {
+    let d = Decoder.new()
+    for id in [" x", "x ", "\tx", "a\tb", "a\u{7f}b", "a\u{01}b", "雪"] {
+        assert read_chunk(mut d, "id: $id\n\n")?.len() == 0
+        assert d.last_event_id() == id
+        assert (try d.last_event_id_header()) is .Err(.InvalidHeader)
+    }
+}
+
+test "default header cap is 4096 bytes" {
+    let d = Decoder.new()
+    let id = ""
+    for _ in 0..4096 { id.push("x") }
+    assert read_chunk(mut d, "id:$id\n\n")?.len() == 0
+    assert d.last_event_id_header()? == .Some(id.clone())
+    id.push("x")
+    assert read_chunk(mut d, "id:$id\n\n")?.len() == 0
+    assert (try d.last_event_id_header()) is .Err(.InvalidHeader)
+}

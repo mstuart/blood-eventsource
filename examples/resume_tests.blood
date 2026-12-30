@@ -1,0 +1,21 @@
+namespace examples
+
+test "resume from the last complete block after a disconnect" {
+    let decoder = eventsource.Decoder.new()
+    let first = "id: 41\ndata: saved\n\nretry: 2500\nid: 42\ndata: incom"
+    let at = 0u64
+    assert decoder.next(first, mut at)? is .Some(_)
+    assert decoder.next(first, mut at)? is .None
+    decoder.finish()
+    assert decoder.retry_ms() == .Some(2500)
+    assert decoder.last_event_id_header()? == .Some("41")
+
+    // Start a fresh response after the application reconnects.
+    decoder.reconnect()
+    at = 0
+    let second = "id: 42\nevent: stock\ndata: complete\n\n"
+    let result = decoder.next(second, mut at)?
+    assert result == .Some(eventsource.Event { event: "stock", data: "complete", id: "42" })
+    assert decoder.next(second, mut at)? is .None
+    decoder.finish()
+}

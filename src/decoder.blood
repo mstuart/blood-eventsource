@@ -1,0 +1,161 @@
+namespace eventsource
+
+/// An owned event. The event name defaults to "message". The ID persists
+/// across events, including events that have no id field of their own.
+@derive(Eq, Show)
+pub struct Event {
+    pub event: str
+    pub data: str
+    pub id: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// A raw line exceeded max_line_bytes. The decoder closed.
+    LineTooLong
+    /// Joined, UTF-8 decoded data exceeded max_data_bytes. The decoder closed.
+    DataTooLong
+    /// The supplied offset was past the end of the chunk.
+    InvalidOffset
+    /// The stream ended or a limit was exceeded.
+    Closed
+    /// The ID cannot be sent unchanged under the header policy.
+    InvalidHeader
+}
+
+/// Decoder state for one logical subscription. Only committed IDs and
+/// retry hints survive a change of connection.
+pub struct Decoder {
+    priv max_line_bytes: u64
+    priv max_data_bytes: u64
+    priv line: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv first: bool = true
+    priv after_cr: bool = false
+    priv closed: bool = false
+    priv event: str = ""
+    priv data: str = ""
+    priv has_data: bool = false
+    priv pending_id: Option<str> = .None
+    priv committed_id: str = ""
+    priv retry: Option<u64> = .None
+}
+
+/// Line bytes include a leading BOM and exclude terminators. Data bytes
+/// include the LF between successive data fields. Both limits are inclusive.
+pub fn Decoder.new(max_line_bytes: u64 = 65536, max_data_bytes: u64 = 1048576) -> Decoder {
+    Decoder { max_line_bytes, max_data_bytes }
+}
+
+/// Discard any unterminated line and unfinished event. Safe to call twice.
+pub fn Decoder.finish(mut d: Decoder) {
+    d.line = std.bytes.Bytes.new()
+    d.first = true
+    d.after_cr = false
+    d.event = ""
+    d.data = ""
+    d.has_data = false
+    d.pending_id = .None
+    d.closed = true
+}
+
+/// Start another response body for the same subscription. Never feed the
+/// remainder of a rejected response as the new body.
+pub fn Decoder.reconnect(mut d: Decoder) {
+    d.finish()
+    d.closed = false
+}
+
+priv fn Decoder.dispatch(mut d: Decoder) -> Option<Event> {
+    // A blank line commits even an empty ID, including in a data-less block.
+    let pending = std.mem.replace(mut d.pending_id, Option<str>.None)
+    if move pending is .Some(id) { d.committed_id = move id }
+    let name = std.mem.replace(mut d.event, "")
+    if !d.has_data { return .None }
+    d.has_data = false
+    if name.is_empty() { name = "message" }
+    let payload = std.mem.replace(mut d.data, "")
+    .Some(Event { event: move name, data: move payload, id: d.committed_id.clone() })
+}
+
+priv fn Decoder.field(mut d: Decoder, line: str) fails { Error } {
+    let colon = line.find(":") ?? line.len()
+    let start = colon
+    if start < line.len() { start += 1 }
+    if start < line.len() && line.byte(start) == ' ' { start += 1 }
+    let name = line[..colon]
+    let value = line[start..]
+    if name == "data" {
+        let room = d.max_data_bytes - d.data.len()
+        if value.len() > room || (d.has_data && value.len() == room) {
+            d.finish()
+            fail .DataTooLong
+        }
+        if d.has_data { d.data.push("\n") }
+        d.data.push(value)
+        d.has_data = true
+    } else if name == "event" {
+        d.event = value.clone()
+    } else if name == "id" {
+        if std.bytes.find_byte_opt(value, 0) is .None { d.pending_id = .Some(value.clone()) }
+    } else if name == "retry" {
+        if retry_value(value) is .Some(ms) { d.retry = .Some(ms) }
+    }
+}
+
+// CR and LF cannot appear inside a valid UTF-8 scalar. Decoding whole lines
+// thus gives the same replacement boundaries regardless of chunk splits.
+priv fn Decoder.end_line(mut d: Decoder) -> Option<Event> fails { Error } {
+    let raw = d.line.view_of()
+    let start = 0u64
+    if d.first && raw.len() >= 3 && raw[0] == 0xef && raw[1] == 0xbb && raw[2] == 0xbf {
+        start = 3
+    }
+    d.first = false
+    if start == raw.len() {
+        d.line.clear()
+        return d.dispatch()
+    }
+    if raw[start] == ':' {
+        d.line.clear()
+        return .None
+    }
+    let text = std.text.from_utf8_lossy(raw[start..])
+    d.line.clear()
+    d.field(text)?
+    .None
+}
+
+/// Read through the next event or the end of this chunk. Start at zero for
+/// each new chunk. Continue with the same offset until next returns None.
+pub fn Decoder.next(mut d: Decoder, chunk: [u8], mut at: u64) -> Option<Event> fails { Error } {
+    if d.closed { fail .Closed }
+    if at > chunk.len() { fail .InvalidOffset }
+    while at < chunk.len() {
+        if d.after_cr {
+            d.after_cr = false
+            if chunk[at] == '\n' {
+                at += 1
+                continue
+            }
+        }
+
+        // Scan at most one byte beyond the remaining budget, even if a
+        // caller passes an entire large response without line terminators.
+        let room = d.max_line_bytes - d.line.len()
+        let stop = if room < chunk.len() - at { at + room + 1 } else { chunk.len() }
+        let end = std.bytes.find_byte2(chunk, at, stop, '\r', '\n')
+        if end - at > room {
+            at = end
+            d.finish()
+            fail .LineTooLong
+        }
+        d.line.push_bytes(chunk[at..end])
+        at = end
+        if end == chunk.len() { break }
+        d.after_cr = chunk[end] == '\r'
+        at += 1
+        let result = d.end_line()?
+        if result is .Some(_) { return move result }
+    }
+    .None
+}
