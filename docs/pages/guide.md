@@ -1,35 +1,33 @@
 # Streaming guide
 
-Read incomplete chunks, keep the last event ID, and reconnect after a dropped response.
+Use one decoder per subscription. Your HTTP client handles connection setup, transfer decoding, and decompression. Feed the resulting bytes to the decoder in arrival order. The [first test](start.md#read-a-stream) shows how to drain each chunk.
 
-Run `bash scripts/check-examples.sh` in the library root to try each example in a separate consumer package. Start with the [installation instructions](start.md).
+## Pause within a chunk
 
-## Reconnect after a disconnect
+If the consumer needs time to process an event, keep the current chunk and `at` together. Calling `next` again with the updated offset resumes where the previous call stopped. Resetting `at` too early would replay data.
 
-Call `finish()` at EOF. It discards any incomplete block. In the reconnect example, ID `42` arrives before the disconnect, but the block lacks a blank line. The next request uses `41`.
+```blood
+namespace examples
 
-- `last_event_id()` returns the ID committed at a blank line, even for an ID-only block. An empty ID clears it. The decoder ignores IDs containing NUL.
-- `last_event_id_header()?` returns the value to send as `Last-Event-ID`. Omit the header for `.None`. The helper rejects nonprintable bytes, non-ASCII text, outer spaces, and values over 4,096 bytes by default with `.InvalidHeader`. The original ID stays available.
-- `retry_ms()` returns the last valid delay as `Option<u64>`. A complete `retry` line takes effect immediately. Empty values, non-ASCII digits, signs, and overflow leave the previous hint intact. Bound the delay and number of attempts in your application.
+test "pause between two events in one chunk" {
+    let stream = eventsource.Decoder.new()
+    let chunk = "id: 41\ndata: red\n\nid: 42\ndata: blue\n\n"
+    let at = 0u64
+    let assert .Some(first) = stream.next(chunk, mut at)?
+    assert first.data == "red"
+    assert stream.last_event_id() == "41"
+    let assert .Some(second) = stream.next(chunk, mut at)?
+    assert second.data == "blue"
+    assert stream.next(chunk, mut at)? is .None
+    stream.finish()
+}
+```
 
-Check for HTTP 200 and a media type of `text/event-stream` before reading a response. Stop reconnecting on HTTP 204. Call `reconnect()` before feeding a new body for the same subscription. It keeps the committed ID and retry hint. Use a new decoder when switching subscriptions.
-
-## Bound input
-
-`Decoder.new(max_line_bytes, max_data_bytes)` accepts two optional, inclusive byte limits.
-
-| Limit            |   Default | What counts                                                | Failure        |
-| ---------------- | --------: | ---------------------------------------------------------- | -------------- |
-| `max_line_bytes` |    65,536 | Raw line, including any leading BOM and excluding CR or LF | `.LineTooLong` |
-| `max_data_bytes` | 1,048,576 | Decoded event data, including inserted newlines            | `.DataTooLong` |
-
-Either limit failure closes the decoder. Discard the rest of that response. Further reads fail with `.Closed` until you call `reconnect()`. An offset past the end of a chunk fails with `.InvalidOffset` and leaves the decoder open.
-
-See the [WHATWG event stream parsing rules](https://html.spec.whatwg.org/multipage/server-sent-events.html#parsing-an-event-stream) for the wire format. The byte limits, `u64` retry range, and conservative header checks are package policies.
+Each returned `Event` owns its strings. You can retain an event after releasing the chunk. A `.None` result means there are no more complete events in that chunk. Only your HTTP client knows when the body has ended.
 
 ## Decode a split UTF-8 character one byte at a time
 
-A chunk can end halfway through a Unicode character. Pass bytes in order and let the decoder carry unfinished input.
+In this test the two bytes of `é` arrive separately. The decoder waits for the end of the line before decoding its bytes.
 
 ```blood
 namespace examples
@@ -49,9 +47,20 @@ test "decode a split UTF-8 character one byte at a time" {
 }
 ```
 
+A lone CR, a lone LF, or a CRLF pair ends a line. Empty reads between CR and LF leave the pair intact. The decoder strips one leading byte order mark and replaces malformed UTF-8 sequences with U+FFFD.
+
+A blank line ends a block. The decoder ignores comments beginning with `:` and unknown field names. Field names are case-sensitive. It removes at most one space after the first colon, then joins repeated `data` values with a newline. Blocks without `data` produce no event.
+
+## Reconnect after a disconnect
+
+Call `finish()` at the end of the response. It discards the partial block and preserves two pieces of state that take effect at different times.
+
+- A blank line commits the most recent valid `id`, even in a block with no `data`. An empty ID clears it. The decoder ignores an ID containing NUL.
+- A terminated `retry` line takes effect immediately. The value must contain only ASCII digits and fit in `u64`. Bound the delay and attempt count before scheduling another request.
+
 ## Resume from the last complete block after a disconnect
 
-Use the last committed ID when the connection closes mid-event. Check the server response before you feed a new body.
+The server's retry hint of 2,500 milliseconds survives the disconnect. The incomplete block for ID `42` doesn't replace ID `41`.
 
 ```blood
 namespace examples
@@ -77,9 +86,26 @@ test "resume from the last complete block after a disconnect" {
 }
 ```
 
+Use the value from `last_event_id_header()?` as the `Last-Event-ID` request header. Omit it for `.None`. On `.InvalidHeader`, avoid trimming or rewriting the ID because that changes the resume position. See the [header policy](api.md#limits).
+
+Stop on HTTP 204. For a fresh 200 response with media type `text/event-stream`, call `reconnect()` before the first read. The server controls replay. If processing an event twice could cause problems, track which updates your application has already applied.
+
+## Bound input
+
+`Decoder.new(max_line_bytes, max_data_bytes)` accepts two optional, inclusive byte limits.
+
+| Limit            |   Default | What counts                                                | Failure        |
+| ---------------- | --------: | ---------------------------------------------------------- | -------------- |
+| `max_line_bytes` |    65,536 | Raw line, including any leading BOM and excluding CR or LF | `.LineTooLong` |
+| `max_data_bytes` | 1,048,576 | Decoded event data, including inserted newlines            | `.DataTooLong` |
+
+Either limit failure closes the decoder. Discard the rest of that response. Further reads fail with `.Closed` until you call `reconnect()`. An offset past the end of a chunk fails with `.InvalidOffset` and leaves the decoder open.
+
+See the [WHATWG event stream parsing rules](https://html.spec.whatwg.org/multipage/server-sent-events.html#parsing-an-event-stream) for the wire format. The byte limits, `u64` retry range, and conservative header checks are package policies.
+
 ## Stop reading a rejected response
 
-Reject a response that exceeds a configured bound. Don't reuse its remaining bytes.
+The two values use four bytes. The newline between them pushes the event over the four-byte budget. The decoder closes before the later event can be mistaken for a valid continuation.
 
 ```blood
 namespace examples
@@ -95,4 +121,4 @@ test "stop reading a rejected response" {
 }
 ```
 
-See the [API reference](api.md) for the complete list of declarations.
+The last committed ID remains available. If the same event exceeds the limit on every retry, stop and inspect the producer or adjust the budget before starting a new subscription.

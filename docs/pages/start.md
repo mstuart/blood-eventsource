@@ -1,47 +1,32 @@
 # Get started
 
-Decode server-sent events in Blood with bounded buffers, resumable event IDs and incremental UTF-8 handling.
-
-<!-- download -->
-
-## Verify your checkout
-
-Use [Blood 0.0.27](https://github.com/anomalyco/blood/releases/tag/v0.0.27), Git, and a supported C compiler. Extract the source archive and run these commands in the library directory.
-
-```sh
-blood pkg fetch
-blood check --frozen
-blood test --engine native --frozen
-bash scripts/check-examples.sh
-```
-
-The script uses a temporary application and a fresh package cache. Allow Git access to fetch any dependencies. The examples use local fixtures.
+Decode two events from two reads. The first read ends halfway through a CRLF line ending, and the second contains the rest of both events.
 
 ## Install in an application
 
-Use a Git checkout of this package. If you downloaded a source archive, run these commands in the extracted directory to create the checkout.
+Use [Blood 0.0.27](https://github.com/anomalyco/blood/releases/tag/v0.0.27), Git, and a native compiler supported by Blood. Git fetches the pinned source from GitHub. The library has no package dependencies.
 
-```sh
-git init -b main
-git add -- src package.blood package.lock LICENSE
-git commit -m "Import blood-eventsource 0.1.0"
+For a new project, run `git init` in an empty directory and save this file as `package.blood`. Skip this step if you have a package.
+
+```text
+Package {
+    name: "examples"
+    toolchain: "0.0.27"
+    caps: []
+}
 ```
 
-From your application root, set `lib` to the absolute checkout path. Use a path without spaces in the file URL.
+From your package root, add `eventsource` at this commit.
 
 ```sh
-lib=/absolute/path/to/blood-eventsource
-blood pkg add "file://$lib" --name=eventsource --rev="$(git -C "$lib" rev-parse HEAD)"
-blood check --frozen
+blood pkg add https://github.com/mstuart/blood-eventsource.git --name=eventsource --rev=d5a429f47f7dfa51b2631a77bb51b5cd09b52e5e
 ```
 
-For a shared project, use a Git URL that every contributor and CI runner can fetch. Pin a commit available on that remote and commit both `package.blood` and `package.lock`.
+Commit `package.blood` and `package.lock` together so other builds use the same revision.
 
 ## Read a stream
 
-Pass the response body to `Decoder.next(chunk, mut at)?` after HTTP transfer and content decoding. Keep one decoder for the subscription. Each chunk starts at offset zero. Continue with the updated offset until `.None` means you've consumed the chunk.
-
-Save this test as `chunks_tests.blood` in the source directory of a package named `examples`. Change the namespace if your package has a different name.
+Save `chunks_tests.blood` next to the manifest. If your package sets `src`, use that directory. Change `namespace examples` to your package's namespace.
 
 ```blood
 namespace examples
@@ -65,8 +50,42 @@ test "read two updates across a chunk boundary" {
 }
 ```
 
-Run `blood test --engine native --frozen`. The first chunk ends between CR and LF. The decoder treats them as one line ending and joins the two `data` fields with a newline. Each returned `Event` owns its `event`, `data`, and `id` strings. The event name defaults to `message`.
+Run these commands from the package root.
 
-The decoder accepts byte slices, including splits inside a UTF-8 character. It removes one leading byte order mark, replaces malformed UTF-8 with U+FFFD, and ignores comments and unknown fields. A blank line dispatches an event only if the block contains a `data` field. A single empty `data` field produces an empty string.
+```sh
+blood check --frozen
+blood test --engine native --frozen
+```
 
-Read the [guide](guide.md) for more examples and the [API reference](api.md) for signatures.
+The first two `data` fields become one payload separated by a newline. The second event has the default name `message`. Its ID, `42`, is available for the next request.
+
+A return value of `.None` means the decoder needs more bytes. Call `finish()` only after the response ends. The [streaming guide](guide.md) covers pauses, disconnects, and oversized events. See the [API reference](api.md) for defaults and errors.
+
+## Run all examples
+
+You can run the [example project](https://github.com/mstuart/blood-eventsource/tree/main/examples) with its own `package.blood`. Extract the example ZIP into an empty directory and run these commands there. Git needs access to GitHub for the first install.
+
+<!-- examples -->
+
+```sh
+git init -q
+blood pkg lock
+blood check --frozen
+blood test --engine native --frozen
+```
+
+Expect `passed=5` and `failed=0`. Once the dependencies are cached, rerun the tests with `blood test --engine native --frozen --offline`.
+
+## Verify your checkout
+
+To check the library itself, extract the source archive and run these commands from its root.
+
+<!-- download -->
+
+```sh
+blood check --frozen --offline
+blood test --engine native --frozen --offline
+bash scripts/check-examples.sh
+```
+
+The script runs the examples against your working copy in a separate project. The fixtures use no live event server.

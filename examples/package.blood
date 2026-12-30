@@ -1,0 +1,8 @@
+Package {
+    name: "examples"
+    toolchain: "0.0.27"
+    caps: []
+    deps: [
+        Dep { name: "eventsource", source: .Git { url: "https://github.com/mstuart/blood-eventsource.git", rev: "d5a429f47f7dfa51b2631a77bb51b5cd09b52e5e" }, caps: [] }
+    ]
+}

@@ -1,0 +1,14 @@
+namespace examples
+
+test "pause between two events in one chunk" {
+    let stream = eventsource.Decoder.new()
+    let chunk = "id: 41\ndata: red\n\nid: 42\ndata: blue\n\n"
+    let at = 0u64
+    let assert .Some(first) = stream.next(chunk, mut at)?
+    assert first.data == "red"
+    assert stream.last_event_id() == "41"
+    let assert .Some(second) = stream.next(chunk, mut at)?
+    assert second.data == "blue"
+    assert stream.next(chunk, mut at)? is .None
+    stream.finish()
+}

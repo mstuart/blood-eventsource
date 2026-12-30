@@ -4,13 +4,13 @@ Use the `eventsource` namespace with Blood 0.0.27. The [guide](guide.md) shows h
 
 ## Limits
 
-The default decoder accepts 65,536 raw bytes per line and 1,048,576 decoded data bytes per event. A line or data overflow closes the current response. Call `reconnect()` only with a new response. The header helper accepts up to 4,096 printable ASCII bytes by default, without leading or trailing spaces.
+Both byte limits are inclusive. The line limit defaults to 65,536 raw bytes and includes the leading byte order mark but excludes line endings. The data limit defaults to 1,048,576 UTF-8 bytes after replacement and includes the LF between successive fields. A line or data overflow closes the decoder. Your client must close the HTTP response. Call `reconnect()` only with a new response. The header helper accepts up to 4,096 printable ASCII bytes by default, without leading or trailing spaces.
 
 ## Functions and methods
 
 ### Decoder.finish
 
-Discard any unterminated line and unfinished event. Safe to call twice.
+Close the decoder and discard an unfinished line or event without dispatching it. This preserves the committed ID and retry hint. Repeated calls are safe.
 
 ```text
 pub fn Decoder.finish(mut d: Decoder)
@@ -18,7 +18,7 @@ pub fn Decoder.finish(mut d: Decoder)
 
 ### Decoder.last_event_id
 
-Last ID committed by a blank line, or "" before the first ID or after a reset.
+Return the committed ID. The result is `""` before the first ID and after an empty `id` field commits. A block without an ID retains the previous value.
 
 ```text
 pub fn Decoder.last_event_id(d: Decoder) -> str
@@ -26,7 +26,7 @@ pub fn Decoder.last_event_id(d: Decoder) -> str
 
 ### Decoder.last_event_id_header
 
-Return the Last-Event-ID value, or None when the header should be omitted. Use printable ASCII without outer spaces so trimming cannot alter the ID.
+Return `.None` for an empty ID or `.Some(value)` for a safe `Last-Event-ID` header value. A value outside the header policy fails with `.InvalidHeader`. The decoder stays usable, and `last_event_id()` still returns the original ID.
 
 ```text
 pub fn Decoder.last_event_id_header(d: Decoder, max_bytes: u64 = 4096) -> Option<str> fails { Error }
@@ -34,7 +34,7 @@ pub fn Decoder.last_event_id_header(d: Decoder, max_bytes: u64 = 4096) -> Option
 
 ### Decoder.new
 
-Line bytes include a leading BOM and exclude terminators. Data bytes include the LF between successive data fields. Both limits are inclusive.
+Create a decoder with the [byte limits](#limits) you supply. A zero line limit permits only empty lines. A zero data limit allows a single empty data field per event.
 
 ```text
 pub fn Decoder.new(max_line_bytes: u64 = 65536, max_data_bytes: u64 = 1048576) -> Decoder
@@ -42,7 +42,9 @@ pub fn Decoder.new(max_line_bytes: u64 = 65536, max_data_bytes: u64 = 1048576) -
 
 ### Decoder.next
 
-Read through the next event or the end of this chunk. Start at zero for each new chunk. Continue with the same offset until next returns None.
+Advance `at` through one event or to the end of the chunk. Start at zero for each new chunk. After `.Some(event)`, reuse the updated offset with the same chunk. After `.None`, get another chunk. A chunk can end inside a line, a UTF-8 character, or a CRLF pair.
+
+An offset past the chunk fails with `.InvalidOffset` without changing the decoder. Reads after `finish()` or a limit failure return `.Closed`.
 
 ```text
 pub fn Decoder.next(mut d: Decoder, chunk: [u8], mut at: u64) -> Option<Event> fails { Error }
@@ -58,7 +60,7 @@ pub fn Decoder.reconnect(mut d: Decoder)
 
 ### Decoder.retry_ms
 
-Last valid retry hint in milliseconds. A terminated retry line takes effect immediately, even without an event or a following blank line.
+Return `.None` before a valid hint or `.Some(ms)` after a terminated `retry` line. Zero is valid. Malformed or overflowing hints preserve the previous value.
 
 ```text
 pub fn Decoder.retry_ms(d: Decoder) -> Option<u64>
