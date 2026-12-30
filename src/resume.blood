@@ -25,7 +25,10 @@ pub fn Decoder.retry_ms(d: Decoder) -> Option<u64> { d.retry }
 /// Return the Last-Event-ID value, or None when the header should be omitted.
 /// Use printable ASCII without outer spaces so trimming cannot alter the ID.
 pub fn Decoder.last_event_id_header(d: Decoder, max_bytes: u64 = 4096) -> Option<str> fails { Error } {
-    let id = d.committed_id
+    header_value(d.committed_id, max_bytes)?
+}
+
+priv fn header_value(id: str, max_bytes: u64) -> Option<str> fails { Error } {
     if id.is_empty() { return .None }
     if id.len() > max_bytes || id.starts_with(" ") || id.ends_with(" ") { fail .InvalidHeader }
     let bytes: [u8] = id
@@ -33,4 +36,39 @@ pub fn Decoder.last_event_id_header(d: Decoder, max_bytes: u64 = 4096) -> Option
         if b < 32 || b > 126 { fail .InvalidHeader }
     }
     .Some(id.clone())
+}
+
+/// Subscription state that can be saved between responses.
+@derive(Eq, Show)
+pub struct Checkpoint {
+    pub id: str = ""
+    pub retry_ms: Option<u64> = .None
+}
+
+/// Snapshot only committed state, even after EOF or a limit error.
+pub fn Decoder.checkpoint(d: Decoder) -> Checkpoint {
+    Checkpoint { id: d.committed_id.clone(), retry_ms: d.retry }
+}
+
+/// Start a fresh response from a saved cursor. Reject impossible SSE IDs
+/// before dropping any in-progress input. Preserve the decoder's limits.
+pub fn Decoder.restore(mut d: Decoder, saved: Checkpoint) fails { Error } {
+    let raw: [u8] = saved.id
+    for b in raw {
+        if b == 0 || b == '\r' || b == '\n' { fail .InvalidHeader }
+    }
+    d.reconnect()
+    d.committed_id = saved.id.clone()
+    d.retry = saved.retry_ms
+}
+
+/// Prepare a reconnect request directly from a stored checkpoint.
+pub fn Checkpoint.last_event_id_header(saved: Checkpoint, max_bytes: u64 = 4096) -> Option<str> fails { Error } {
+    header_value(saved.id, max_bytes)?
+}
+
+/// Bound the server hint or local fallback before scheduling a reconnect.
+pub fn Checkpoint.delay_ms(saved: Checkpoint, fallback: u64, maximum: u64) -> u64 {
+    let delay = saved.retry_ms ?? fallback
+    if delay > maximum { maximum } else { delay }
 }

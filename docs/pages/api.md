@@ -8,6 +8,54 @@ Both byte limits are inclusive. The line limit defaults to 65,536 raw bytes and 
 
 ## Functions and methods
 
+### Checkpoint.delay_ms
+
+Use the server retry hint if present, including zero, or the caller’s fallback. Cap either at the maximum. Both arguments use milliseconds.
+
+```text
+pub fn Checkpoint.delay_ms(saved: Checkpoint, fallback: u64, maximum: u64) -> u64
+```
+
+### Checkpoint.last_event_id_header
+
+Apply the same header policy as the decoder directly to a saved cursor. Empty IDs omit the header.
+
+```text
+pub fn Checkpoint.last_event_id_header(saved: Checkpoint, max_bytes: u64 = 4096) -> Option<str> fails { Error }
+```
+
+### Decoder.checkpoint
+
+Copy the committed ID and most recent valid retry hint. Pending fields and unfinished events stay with the current decoder.
+
+```text
+pub fn Decoder.checkpoint(d: Decoder) -> Checkpoint
+```
+
+### Decoder.is_closed
+
+Return true after EOF via `finish()` or a byte limit failure. Reconnect, restore and reset reopen the decoder.
+
+```text
+pub fn Decoder.is_closed(d: Decoder) -> bool
+```
+
+### Decoder.reset
+
+Start a different subscription. Clear all buffered input, the ID and the retry hint while retaining both byte limits.
+
+```text
+pub fn Decoder.reset(mut d: Decoder)
+```
+
+### Decoder.restore
+
+Start a fresh response with the saved ID and retry hint. A NUL, CR or LF in the ID fails with `.InvalidHeader` before changing any state. Other Unicode IDs are valid protocol values. Validate them separately before sending HTTP headers.
+
+```text
+pub fn Decoder.restore(mut d: Decoder, saved: Checkpoint) fails { Error }
+```
+
 ### Decoder.finish
 
 Close the decoder and discard an unfinished line or event without dispatching it. This preserves the committed ID and retry hint. Repeated calls are safe.
@@ -67,6 +115,15 @@ pub fn Decoder.retry_ms(d: Decoder) -> Option<u64>
 ```
 
 ## Types and errors
+
+### Checkpoint
+
+```text
+pub struct Checkpoint {
+    pub id: str = ""
+    pub retry_ms: Option<u64> = .None
+}
+```
 
 ### Decoder
 

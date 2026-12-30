@@ -159,3 +159,13 @@ pub fn Decoder.next(mut d: Decoder, chunk: [u8], mut at: u64) -> Option<Event> f
     }
     .None
 }
+
+/// True after finish or a byte limit failure, until a new response starts.
+pub fn Decoder.is_closed(d: Decoder) -> bool { d.closed }
+
+/// Begin an unrelated subscription with the same byte limits.
+pub fn Decoder.reset(mut d: Decoder) {
+    d.reconnect()
+    d.committed_id = ""
+    d.retry = .None
+}
